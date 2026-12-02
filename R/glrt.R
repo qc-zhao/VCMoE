@@ -76,6 +76,28 @@
   out
 }
 
+# Resolve the GLRT method before adding defaults, so explicit projection
+# weights from earlier versions keep their meaning.
+.vcmoe_glrt_null_method <- function(fit, control) {
+  method <- control[["null_method"]]
+  weights <- control[["null_projection"]]
+  if (!identical(fit$engine_id, "joint_path_em")) {
+    if (!is.null(method)) {
+      stop("`null_method` is available only for joint-path GLRTs.", call. = FALSE)
+    }
+    return("bfgs")
+  }
+  if (is.null(method)) {
+    return(if (is.null(weights)) "plugin" else "projection")
+  }
+  method <- match.arg(method, c("plugin", "projection"))
+  if (identical(method, "plugin") && !is.null(weights)) {
+    stop("`null_projection` cannot be combined with `null_method = \"plugin\"`.",
+         call. = FALSE)
+  }
+  method
+}
+
 .vcmoe_glrt_normalize_calibration <- function(calibration) {
   calibration <- match.arg(
     calibration,
@@ -584,6 +606,44 @@
   list(parameters = grid_parameters, projection = projection)
 }
 
+# Build the common levels and the fixed coordinates in each M-step block.
+# Dispersion paths are represented on the log scale in the parameter table.
+.vcmoe_glrt_plugin_constraints <- function(grid_parameters, constraint, spec, grid) {
+  shared <- constraint$shared_parameters
+  levels <- vapply(shared, function(parameter) {
+    path <- vapply(grid_parameters, `[[`, numeric(1L), parameter)
+    if (any(!is.finite(path))) {
+      stop("Non-finite full-fit path for `", parameter, "`.", call. = FALSE)
+    }
+    if (length(grid) == 1L) path[[1L]] else mean(stats::approx(grid, path, spec$u, rule = 2)$y)
+  }, numeric(1L))
+  slopes <- constraint$fixed_zero_parameters
+  values <- c(levels, stats::setNames(numeric(length(slopes)), slopes))
+  table <- spec$parameter_table
+  rows <- table[match(names(values), table$parameter), , drop = FALSE]
+  slope <- as.integer(rows$block == "slope")
+
+  gate <- rows$coefficient_set == "gating_contrast"
+  gate_terms <- unique(table$term[table$coefficient_set == "gating_contrast"])
+  contrasts <- unique(table$component[table$coefficient_set == "gating_contrast"])
+  gate_index <- (match(rows$component[gate], contrasts) - 1L) * 2L * spec$p +
+    slope[gate] * spec$p + match(rows$term[gate], gate_terms)
+  gating <- list(index = gate_index, value = unname(values[gate]))
+
+  expert_terms <- unique(table$term[table$coefficient_set == "expert"])
+  index <- match(rows$term, expert_terms) + slope * spec$q
+  sigma <- rows$coefficient_set == "nuisance" & rows$term == "log_sigma"
+  index[sigma] <- 2L * spec$q + 1L + slope[sigma]
+  expert <- lapply(spec$component_labels, function(component) {
+    use <- rows$component == component & (rows$coefficient_set == "expert" | sigma)
+    list(index = index[use], value = unname(values[use]))
+  })
+  theta <- rep(NA_real_, spec$k)
+  use_theta <- rows$coefficient_set == "nuisance" & rows$term == "log_theta"
+  theta[match(rows$component[use_theta], spec$component_labels)] <- exp(values[use_theta])
+  list(values = values, levels = levels, fixed = list(gating = gating, expert = expert, theta = theta))
+}
+
 .vcmoe_glrt_joint_path_initial_posterior <- function(fit) {
   n <- length(fit$fitted$u)
   if (!is.null(fit$joint_path_posterior) &&
@@ -604,7 +664,7 @@
   posterior / rowSums(posterior)
 }
 
-.vcmoe_glrt_joint_path_null_fit <- function(fit, constraint, control = list()) {
+.vcmoe_glrt_joint_path_null_fit <- function(fit, constraint, control = list(), method = "projection") {
   .vcmoe_dev_require_fit(fit)
   if (!identical(fit$engine_id %||% "local_grid_em", "joint_path_em")) {
     stop("Joint-path constrained null fitting requires a joint-path fit.",
@@ -634,16 +694,20 @@
     NULL
   }
   path_posterior <- .vcmoe_glrt_joint_path_initial_posterior(fit)
-  params_list <- lapply(seq_along(fit$u_grid), function(grid_id) {
-    .vcmoe_dev_unpack_parameter(
-      .vcmoe_dev_parameter_vector(fit, grid_id),
-      .vcmoe_dev_parameter_spec(fit, grid_id)
-    )
-  })
+  specs <- lapply(seq_along(fit$u_grid), function(i) .vcmoe_dev_parameter_spec(fit, i))
+  grid_parameters <- lapply(seq_along(specs), function(i) .vcmoe_dev_parameter_vector(fit, i))
+  plugin <- identical(method, "plugin")
+  fixed <- NULL
+  if (plugin) {
+    fixed <- .vcmoe_glrt_plugin_constraints(grid_parameters, constraint, spec1, fit$u_grid)
+    for (i in seq_along(grid_parameters)) {
+      grid_parameters[[i]][names(fixed$values)] <- fixed$values
+    }
+  }
+  params_list <- Map(.vcmoe_dev_unpack_parameter, grid_parameters, specs)
   posterior_by_grid <- array(
     NA_real_, dim = c(length(u), fit$k, length(fit$u_grid))
   )
-  loglik <- rep(NA_real_, length(fit$u_grid))
   trace <- data.frame(
     iteration = integer(0L),
     objective = numeric(0L),
@@ -658,46 +722,31 @@
 
   for (iter in seq_len(as.integer(glrt_control$maxit))) {
     previous_posterior <- path_posterior
-    previous_parameters <- lapply(seq_along(params_list), function(grid_id) {
-      .vcmoe_glrt_params_to_parameter_vector(
-        params_list[[grid_id]],
-        .vcmoe_dev_parameter_spec(fit, grid_id)
-      )
-    })
+    previous_parameters <- if (plugin) grid_parameters else
+      Map(.vcmoe_glrt_params_to_parameter_vector, params_list, specs)
     objective_old <- objective
 
     for (grid_id in seq_along(fit$u_grid)) {
-      weights <- .local_weights(
-        u, fit$u_grid[[grid_id]], fit$bandwidth, spec1$estimation_spec
-      )
-      du <- .local_du(
-        u, fit$u_grid[[grid_id]], fit$bandwidth, spec1$estimation_spec
-      )
+      spec <- specs[[grid_id]]
       params_list[[grid_id]] <- .m_step(
-        y, trials, fit$family, z_design, x_design, du, offset,
-        weights, path_posterior, params_list[[grid_id]], fit_control
+        y, trials, fit$family, z_design, x_design, spec$du, offset,
+        spec$weights, path_posterior, params_list[[grid_id]], fit_control,
+        fixed = fixed$fixed
       )
     }
 
-    grid_parameters <- lapply(seq_along(params_list), function(grid_id) {
-      .vcmoe_glrt_params_to_parameter_vector(
-        params_list[[grid_id]],
-        .vcmoe_dev_parameter_spec(fit, grid_id)
-      )
-    })
-    projected <- .vcmoe_glrt_project_grid_parameters(
-      grid_parameters,
-      constraint,
-      projection_weights = projection_weights
-    )
-    grid_parameters <- projected$parameters
-    projection_summary <- projected$projection
-    params_list <- lapply(seq_along(grid_parameters), function(grid_id) {
-      .vcmoe_dev_unpack_parameter(
-        grid_parameters[[grid_id]],
-        .vcmoe_dev_parameter_spec(fit, grid_id)
-      )
-    })
+    grid_parameters <- Map(.vcmoe_glrt_params_to_parameter_vector, params_list, specs)
+    if (plugin) {
+      # Restore exact fixed coordinates after the log/exp and contrast conversions.
+      for (i in seq_along(grid_parameters)) {
+        grid_parameters[[i]][names(fixed$values)] <- fixed$values
+      }
+    } else {
+      projected <- .vcmoe_glrt_project_grid_parameters(grid_parameters, constraint, projection_weights)
+      grid_parameters <- projected$parameters
+      projection_summary <- projected$projection
+    }
+    params_list <- Map(.vcmoe_dev_unpack_parameter, grid_parameters, specs)
 
     param_delta_values <- vapply(seq_along(grid_parameters), function(grid_id) {
       delta <- abs(grid_parameters[[grid_id]] - previous_parameters[[grid_id]])
@@ -710,19 +759,10 @@
     }
 
     for (grid_id in seq_along(fit$u_grid)) {
-      weights <- .local_weights(
-        u, fit$u_grid[[grid_id]], fit$bandwidth, spec1$estimation_spec
-      )
-      du <- .local_du(
-        u, fit$u_grid[[grid_id]], fit$bandwidth, spec1$estimation_spec
-      )
+      spec <- specs[[grid_id]]
       posterior_by_grid[, , grid_id] <- .e_step(
-        y, trials, fit$family, z_design, x_design, du, offset,
+        y, trials, fit$family, z_design, x_design, spec$du, offset,
         params_list[[grid_id]], fit_control
-      )
-      loglik[[grid_id]] <- .local_loglik(
-        y, trials, fit$family, z_design, x_design, du, offset,
-        weights, params_list[[grid_id]], fit_control
       )
     }
     for (grid_id in seq_along(fit$u_grid)) {
@@ -767,24 +807,20 @@
     }
   }
 
-  final_parameters <- lapply(seq_along(params_list), function(grid_id) {
-    .vcmoe_glrt_params_to_parameter_vector(
-      params_list[[grid_id]],
-      .vcmoe_dev_parameter_spec(fit, grid_id)
-    )
-  })
-  final_parameters <- .vcmoe_glrt_project_grid_parameters(
-    final_parameters,
-    constraint,
-    projection_weights = projection_weights
-  )$parameters
-  null_fit <- .vcmoe_glrt_apply_grid_parameters(fit, final_parameters)
+  if (!plugin) {
+    final <- Map(.vcmoe_glrt_params_to_parameter_vector, params_list, specs)
+    grid_parameters <- .vcmoe_glrt_project_grid_parameters(final, constraint, projection_weights)$parameters
+  }
+  null_fit <- .vcmoe_glrt_apply_grid_parameters(fit, grid_parameters)
+  null_fit$diagnostics$glrt_null_method <- method
   null_fit$diagnostics$glrt_null_optim_convergence <- if (converged) 0L else 1L
   null_fit$diagnostics$glrt_null_optim_value <- if (is.finite(objective)) -objective else NA_real_
   null_fit$diagnostics$glrt_null_optim_error <- NA_character_
   null_fit$diagnostics$glrt_null_engine <- "joint_path_em_constrained_null"
   null_fit$diagnostics$glrt_statistic_criterion <- "nearest_grid_sample_loglik"
-  null_fit$diagnostics$glrt_null_averaging_measure <- if (is.null(projection_weights)) {
+  null_fit$diagnostics$glrt_null_averaging_measure <- if (plugin) {
+    "full_path_observation_mean"
+  } else if (is.null(projection_weights)) {
     "uniform_grid"
   } else {
     "nearest_grid_assignment_frequency"
@@ -801,7 +837,13 @@
   null_fit$diagnostics$joint_path_converged <- converged
   null_fit$diagnostics$joint_path_trace <- trace
   null_fit$diagnostics$joint_path_selected_start <- NA_integer_
-  null_fit$diagnostics$glrt_null_projection <- projection_summary
+  if (plugin) {
+    null_fit$diagnostics$glrt_null_projection <- NULL
+    null_fit$diagnostics$glrt_null_fixed_values <- fixed$levels
+  } else {
+    null_fit$diagnostics$glrt_null_fixed_values <- NULL
+    null_fit$diagnostics$glrt_null_projection <- projection_summary
+  }
   null_fit$diagnostics$source_engine <- "joint_path_em"
   null_fit
 }
@@ -847,6 +889,7 @@
   null_fit$diagnostics$glrt_null_optim_value <- opt$value
   null_fit$diagnostics$glrt_null_optim_error <- NA_character_
   null_fit$diagnostics$glrt_null_engine <- "local_grid_bfgs_constrained_null"
+  null_fit$diagnostics$glrt_null_method <- "bfgs"
   null_fit$diagnostics$glrt_statistic_criterion <-
     "summed_kernel_weighted_local_pseudologlik"
   null_fit$diagnostics$glrt_null_averaging_measure <- "constrained_bfgs"
@@ -855,9 +898,9 @@
   .vcmoe_glrt_recompute_reduced_cache(null_fit, constraint)
 }
 
-.vcmoe_glrt_null_fit <- function(fit, constraint, control = list()) {
+.vcmoe_glrt_null_fit <- function(fit, constraint, control = list(), method = "projection") {
   if (identical(fit$engine_id %||% "local_grid_em", "joint_path_em")) {
-    return(.vcmoe_glrt_joint_path_null_fit(fit, constraint, control = control))
+    return(.vcmoe_glrt_joint_path_null_fit(fit, constraint, control = control, method = method))
   }
   .vcmoe_glrt_null_fit_bfgs(fit, constraint, control = control)
 }
@@ -1097,13 +1140,16 @@
       boot_fit <- suppressWarnings(.vcmoe_bootstrap_refit(fit, fit_args))
       boot_constraint <- .vcmoe_glrt_bootstrap_constraint(fit, boot_fit, constraint)
       boot_fit <- boot_constraint$fit
-      boot_null <- .vcmoe_glrt_null_fit(boot_fit, boot_constraint$constraint, control = control)
+      boot_null <- .vcmoe_glrt_null_fit(
+        boot_fit, boot_constraint$constraint, control = control, method = null_fit$diagnostics$glrt_null_method
+      )
       statistic <- .vcmoe_glrt_statistic(boot_fit, boot_null, glrt_control$lambda_tol,
                                          glrt_control$lambda_type)
       statistic$component_map <- boot_constraint$component_map
       statistic$engine_id <- boot_fit$engine_id %||% "local_grid_em"
       statistic$null_engine_id <- boot_null$diagnostics$glrt_null_engine %||%
         "local_grid_bfgs_constrained_null"
+      statistic$null_method <- boot_null$diagnostics$glrt_null_method
       statistic$null_convergence <- boot_null$diagnostics$glrt_null_optim_convergence %||%
         NA_integer_
       statistic$null_error <- boot_null$diagnostics$glrt_null_optim_error %||%
@@ -1117,6 +1163,7 @@
         status = "failed",
         engine_id = NA_character_,
         null_engine_id = NA_character_,
+        null_method = NA_character_,
         null_convergence = NA_integer_,
         null_converged = NA,
         lambda = NA_real_,
@@ -1147,6 +1194,7 @@
         status = replicate_status,
         engine_id = result$engine_id,
         null_engine_id = result$null_engine_id,
+        null_method = result$null_method,
         null_convergence = result$null_convergence,
         null_converged = null_converged,
         lambda = result$lambda,
@@ -1258,9 +1306,11 @@ vcmoe_fit_reduced <- function(fit,
 #' @param control Controls for constrained null optimization and diagnostics:
 #'   `lambda_type` (`"observation"`, the default; `"fit_objective"`, the scale
 #'   used by VCMoE 0.2.0; or `"grid_sum"`), `strict` (default `FALSE`),
-#'   `C_const` (default 1), `null_projection` for joint-path nulls
-#'   (`"uniform"`, the default, or `"sample_weighted"`, the rule of VCMoE
-#'   0.2.0), `maxit` and `reltol` for the null optimizer, and `lambda_tol`.
+#'   `C_const` (default 1), `maxit` and `reltol` for the null optimizer,
+#'   and `lambda_tol`. For joint-path fits, `null_method` selects `"plugin"`
+#'   (default) or `"projection"`. Supplying `null_projection` (`"uniform"`
+#'   or `"sample_weighted"`) selects the projection method and is
+#'   incompatible with an explicit `null_method = "plugin"`.
 #' @param refit_control Controls overriding bootstrap full-model refits.
 #' @param verbose Whether to message bootstrap progress.
 #' @details
@@ -1291,26 +1341,37 @@ vcmoe_fit_reduced <- function(fit,
 #' cluster-robust path tests of [vcmoe_confband()] instead.
 #'
 #' **Null fits.** Local-grid fits use a constrained BFGS null optimizer.
-#' Joint-path fits use a grid-projected null: after every M-step each
-#' constrained coefficient path is replaced by its average over the grid
-#' points (equal weights by default; with `null_projection =
-#' "sample_weighted"`, weights proportional to the number of observations
-#' assigned to each nearest grid point), and constrained local slopes are set
-#' to zero. An optimizer error, or a null fit
+#' For joint-path fits, the plug-in null evaluates each tested full-fit
+#' coefficient path at the observed modifier values by linear interpolation,
+#' using the nearest endpoint outside the grid. It fixes that path at the
+#' arithmetic mean of these values and its local slope at zero. Dispersion
+#' paths use the fitted log scale. The remaining parameters and posterior
+#' membership probabilities are updated conditional on the fixed values.
+#' The choice of null method can change the statistic and p-value.
+#' To reproduce VCMoE 0.3.0, set `control = list(null_method = "projection")`.
+#' That method projects each tested path after every M-step using equal grid
+#' weights, or nearest-grid observation counts for `null_projection =
+#' "sample_weighted"`. The default of [vcmoe_fit_reduced()] is grid projection
+#' for joint-path fits. An optimizer error, or a null fit
 #' that beats the full fit on the fitted objective, blocks the test and
 #' returns an `NA` p-value. A null fit that stops at its iteration limit gives
 #' a p-value with the warning `null_optimizer_not_fully_converged` and
 #' `null_converged = FALSE`; `strict = TRUE` blocks it, together with every
 #' other warning.
 #'
-#' **Bootstrap.** Bootstrap refits preserve the engine of `fit`. Each refit
+#' **Bootstrap.** Bootstrap refits preserve the engine of `fit` and the
+#' selected null method. Each plug-in draw computes its fixed levels from its
+#' own full refit. Each refit
 #' numbers its components independently, so a component-specific test follows
 #' the matched reference component into the refit; for a gating contrast with
 #' `k >= 3` both components of the contrast are followed. Draws whose null
 #' optimizer failed, or whose null beats the full refit, are excluded; draws
 #' whose null fit only reached its iteration limit are kept.
 #' `bootstrap_counts` reports the requested, successful and excluded draws.
-#' @return A `vcmoe_glrt` object.
+#' @return A `vcmoe_glrt` object. `settings$null_method` identifies the
+#'   fitted null method and `null_converged` reports its convergence.
+#'   For the plug-in method, `null_fit$diagnostics$glrt_null_fixed_values`
+#'   contains the fixed levels. Bootstrap diagnostics are in `replicate_summary`.
 #' @export
 vcmoe_glrt <- function(fit, data,
                        test = c("coefficient", "constant_block", "constant_all"),
@@ -1334,7 +1395,8 @@ vcmoe_glrt <- function(fit, data,
   }
 
   constraint <- .vcmoe_glrt_constraint(fit, test, coefficient_set[[1L]], component, term)
-  null_fit <- .vcmoe_glrt_null_fit(fit, constraint, control = control)
+  method <- .vcmoe_glrt_null_method(fit, control)
+  null_fit <- .vcmoe_glrt_null_fit(fit, constraint, control = control, method = method)
   observed <- .vcmoe_glrt_statistic(fit, null_fit, glrt_control$lambda_tol, glrt_control$lambda_type)
 
   warnings <- .vcmoe_glrt_fit_warnings(fit, glrt_control)
@@ -1506,6 +1568,7 @@ vcmoe_glrt <- function(fit, data,
       null_engine_id = null_fit$diagnostics$glrt_null_engine %||%
         "local_grid_bfgs_constrained_null",
       statistic_criterion = statistic_criterion,
+      null_method = null_fit$diagnostics$glrt_null_method,
       null_averaging_measure = null_averaging_measure,
       constrained_mle = constrained_mle,
       calibration_status = calibration_status,

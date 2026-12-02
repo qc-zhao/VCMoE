@@ -68,6 +68,28 @@ test_that("joint-path Binomial and NB offset fits return finite family outputs",
   expect_true(all(is.finite(coef(nb_fit, "theta"))))
   expect_true(all(coef(nb_fit, "theta") > 0))
   expect_true(all(is.finite(predict(nb_fit, type = "mean"))))
+
+  for (fit in list(grouped_fit, nb_fit)) {
+    grouped_case <- identical(fit$family, "binomial")
+    block <- if (grouped_case) "gating" else "expert"
+    data <- if (grouped_case) grouped$data else nb$data
+    result <- suppressWarnings(vcmoe_glrt(
+      fit, data, test = "constant_block", coefficient_set = block, control = list(maxit = 2L)
+    ))
+    constraint <- VCMoE:::.vcmoe_glrt_constraint(fit, "constant_block", block, NULL, NULL)
+    full <- lapply(seq_along(fit$u_grid), function(i) VCMoE:::.vcmoe_dev_parameter_vector(fit, i))
+    null <- lapply(seq_along(fit$u_grid), function(i) {
+      VCMoE:::.vcmoe_dev_parameter_vector(result$null_fit, i)
+    })
+    for (parameter in constraint$shared_parameters) {
+      path <- vapply(full, `[[`, numeric(1), parameter)
+      level <- mean(stats::approx(fit$u_grid, path, fit$fitted$u, rule = 2)$y)
+      expect_equal(vapply(null, `[[`, numeric(1), parameter), rep(level, length(path)), tolerance = 1e-9)
+    }
+    for (parameter in constraint$fixed_zero_parameters) {
+      expect_equal(vapply(null, `[[`, numeric(1), parameter), rep(0, length(null)))
+    }
+  }
 })
 
 test_that("joint-path dense-grid and progress guardrails are active", {
@@ -204,7 +226,7 @@ test_that("joint-path analytic and bootstrap inference preserve the engine", {
   )))
 })
 
-test_that("joint-path reduced and GLRT null fits use projected EM", {
+test_that("joint-path GLRT uses the plug-in null and standalone reduced fits use projection", {
   sim <- simulate_vcmoe_gaussian(n = 80, k = 2, seed = 8701, separation = 1.7)
   fit <- suppressWarnings(vcmoe_fit(
     y ~ z1 | x1,
@@ -226,17 +248,13 @@ test_that("joint-path reduced and GLRT null fits use projected EM", {
   )
   expect_true(all(is.finite(predict(reduced, type = "mean"))))
   expect_true(all(apply(reduced$coefficients$gating, c(2L, 3L), stats::sd) < 1e-10))
+  expect_identical(reduced$reduced_model$null_averaging_measure, "uniform_grid")
 
-  glrt <- suppressWarnings(vcmoe_glrt(
-    fit,
-    sim$data,
-    test = "coefficient",
-    coefficient_set = "expert",
-    component = 1,
-    term = "z1",
-    calibration = "none",
-    control = list(maxit = 4L, strict = FALSE)
+  run <- function(..., source_fit = fit) suppressWarnings(vcmoe_glrt(
+    source_fit, sim$data, test = "coefficient", coefficient_set = "expert", component = 1,
+    term = "z1", control = list(maxit = 4L, ...)
   ))
+  glrt <- run()
   expect_identical(
     glrt$null_fit$diagnostics$glrt_null_engine,
     "joint_path_em_constrained_null"
@@ -245,16 +263,31 @@ test_that("joint-path reduced and GLRT null fits use projected EM", {
     glrt$null_fit$diagnostics$glrt_statistic_criterion,
     "nearest_grid_sample_loglik"
   )
-  expect_identical(glrt$settings$null_averaging_measure, "uniform_grid")
-  weighted <- suppressWarnings(vcmoe_glrt(
-    fit, sim$data, test = "coefficient", coefficient_set = "expert", component = 1, term = "z1",
-    calibration = "none", control = list(maxit = 4L, null_projection = "sample_weighted")
-  ))
+  expect_identical(glrt$settings$null_method, "plugin")
+  expect_identical(glrt$settings$null_averaging_measure, "full_path_observation_mean")
+  path <- fit$coefficients$expert[, 1L, "z1"]
+  level <- mean(stats::approx(fit$u_grid, path, xout = fit$fitted$u, rule = 2)$y)
+  expect_equal(as.numeric(glrt$null_fit$coefficients$expert[, 1L, "z1"]),
+               rep(level, length(path)), tolerance = 1e-10)
+  expect_equal(as.numeric(glrt$null_fit$coefficients$expert_slope[, 1L, "z1"]),
+               rep(0, length(path)))
+  expect_equal(glrt$lambda, run(null_method = "plugin")$lambda)
+
+  projection <- run(null_method = "projection")
+  expect_identical(projection$settings$null_averaging_measure, "uniform_grid")
+  expect_identical(projection$settings$null_method, "projection")
+  expect_equal(projection$null_fit$coefficients, run(null_projection = "uniform")$null_fit$coefficients)
+  expect_null(run(source_fit = projection$null_fit)$null_fit$diagnostics$glrt_null_projection)
+  expect_null(run(null_method = "projection", source_fit = glrt$null_fit)$null_fit$diagnostics$glrt_null_fixed_values)
+  weighted <- run(null_projection = "sample_weighted")
+  expect_identical(weighted$settings$null_method, "projection")
   expect_identical(weighted$settings$null_averaging_measure, "nearest_grid_assignment_frequency")
-  expect_error(suppressWarnings(vcmoe_glrt(
-    fit, sim$data, test = "coefficient", coefficient_set = "expert", component = 1, term = "z1",
-    calibration = "none", control = list(null_projection = "median")
-  )), "should be one of")
+  expect_equal(weighted$lambda, run(null_method = "projection", null_projection = "sample_weighted")$lambda)
+  expect_error(run(null_projection = "median"), "should be one of")
+  expect_error(run(null_method = "bogus"), "null_method|should be one of")
+  for (weight in c("uniform", "sample_weighted")) {
+    expect_error(run(null_method = "plugin", null_projection = weight), "null_projection")
+  }
   expect_false(glrt$settings$constrained_mle)
   expect_identical(glrt$settings$theory_status, "analytic_calibration_approximate")
   expect_identical(glrt$lambda_type, "observation")
@@ -353,6 +386,7 @@ test_that("joint-path null failures propagate and nonconvergence blocks GLRT", {
   expect_identical(glrt$status, "warning")
   expect_false(glrt$null_converged)
   expect_true("null_optimizer_not_fully_converged" %in% glrt$warnings)
+  expect_identical(glrt$settings$null_method, "plugin")
   strict <- suppressWarnings(vcmoe_glrt(
     fit,
     sim$data,
@@ -404,6 +438,9 @@ test_that("local-grid GLRT retains the constrained BFGS null engine", {
     "observation_level_mixture_loglik_interpolated_paths"
   )
   expect_identical(glrt$settings$theory_status, "analytic_calibration_not_validated_for_local_grid_fits")
+  expect_identical(glrt$settings$null_method, "bfgs")
+  expect_error(vcmoe_glrt(fit, sim$data, term = "z1", control = list(null_method = "plugin")),
+               "joint-path")
   expect_true(glrt$settings$constrained_mle)
   legacy <- suppressWarnings(vcmoe_glrt(
     fit, sim$data, test = "coefficient", coefficient_set = "expert", component = 1, term = "z1",
@@ -441,7 +478,7 @@ test_that("GLRT defaults to an uncalibrated statistic", {
   expect_true(is.na(glrt$p_value))
 })
 
-test_that("joint-path GLRT bootstrap preserves full and null engines", {
+test_that("joint-path GLRT bootstrap recomputes the plug-in level from each full refit", {
   sim <- simulate_vcmoe_gaussian(n = 60, k = 2, seed = 8771, separation = 2.0)
   fit <- suppressWarnings(vcmoe_fit(
     y ~ z1 | x1,
@@ -452,6 +489,20 @@ test_that("joint-path GLRT bootstrap preserves full and null engines", {
     engine = "joint_path_em",
     control = list(maxit = 60L, n_starts = 1L, seed = 8772, warn_ambiguous = FALSE)
   ))
+  # A single-grid path has one level. Capture the selected component after
+  # label matching so that each null is compared with its own full fit.
+  fit_null <- VCMoE:::.vcmoe_glrt_null_fit
+  levels <- list()
+  record_null <- function(fit, constraint, ...) {
+    null <- fit_null(fit, constraint, ...)
+    component <- constraint$component
+    levels[[length(levels) + 1L]] <<- c(
+      full = unname(fit$coefficients$expert[1L, component, "z1"]),
+      null = unname(null$coefficients$expert[1L, component, "z1"])
+    )
+    null
+  }
+  testthat::local_mocked_bindings(.vcmoe_glrt_null_fit = record_null, .package = "VCMoE")
   glrt <- suppressWarnings(vcmoe_glrt(
     fit,
     sim$data,
@@ -472,7 +523,15 @@ test_that("joint-path GLRT bootstrap preserves full and null engines", {
   expect_false(identical(glrt$status, "blocked"))
   expect_identical(glrt$settings$calibration_status, "parametric_bootstrap")
   expect_equal(nrow(glrt$replicate_summary), 2L)
-  expect_true(all(glrt$replicate_summary$status == "ok"))
+  expect_identical(glrt$replicate_summary$null_method, rep("plugin", 2L))
+  expect_length(levels, 3L)
+  levels <- do.call(rbind, levels)
+  expect_equal(levels[, "full"], levels[, "null"], tolerance = 1e-10)
+  expect_true(all(abs(levels[-1L, "full"] - levels[1L, "full"]) > 1e-6))
+  draws <- glrt$replicate_summary
+  expect_true(any(draws$status == "ok"))
+  expect_equal(draws$status == "ok", is.na(draws$block_reason))
+  expect_true(all(draws$lambda_fit_objective[draws$status == "ok"] >= -1e-7))
   expect_true(all(glrt$replicate_summary$engine_id == "joint_path_em"))
   expect_true(all(
     glrt$replicate_summary$null_engine_id == "joint_path_em_constrained_null"

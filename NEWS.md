@@ -1,3 +1,11 @@
+# VCMoE (development version)
+
+- `vcmoe_glrt()` now uses a plug-in null by default for joint-path fits.
+  Each tested coefficient path is fixed at its full-fit mean over the observed
+  modifier values while the remaining parameters are refitted. This can
+  change the statistic and p-value. Use `control = list(null_method = "projection")`
+  to reproduce 0.3.0. An explicit `null_projection` also selects that method.
+
 # VCMoE 0.3.0
 
 ## Fitting and convergence

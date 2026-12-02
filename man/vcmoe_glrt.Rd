@@ -49,16 +49,21 @@ approximation; \code{"bootstrap"} uses parametric bootstrap calibration;
 \item{control}{Controls for constrained null optimization and diagnostics:
 \code{lambda_type} (\code{"observation"}, the default; \code{"fit_objective"}, the scale
 used by VCMoE 0.2.0; or \code{"grid_sum"}), \code{strict} (default \code{FALSE}),
-\code{C_const} (default 1), \code{null_projection} for joint-path nulls
-(\code{"uniform"}, the default, or \code{"sample_weighted"}, the rule of VCMoE
-0.2.0), \code{maxit} and \code{reltol} for the null optimizer, and \code{lambda_tol}.}
+\code{C_const} (default 1), \code{maxit} and \code{reltol} for the null optimizer,
+and \code{lambda_tol}. For joint-path fits, \code{null_method} selects \code{"plugin"}
+(default) or \code{"projection"}. Supplying \code{null_projection} (\code{"uniform"}
+or \code{"sample_weighted"}) selects the projection method and is
+incompatible with an explicit \code{null_method = "plugin"}.}
 
 \item{refit_control}{Controls overriding bootstrap full-model refits.}
 
 \item{verbose}{Whether to message bootstrap progress.}
 }
 \value{
-A \code{vcmoe_glrt} object.
+A \code{vcmoe_glrt} object. \code{settings$null_method} identifies the
+fitted null method and \code{null_converged} reports its convergence.
+For the plug-in method, \code{null_fit$diagnostics$glrt_null_fixed_values}
+contains the fixed levels. Bootstrap diagnostics are in \code{replicate_summary}.
 }
 \description{
 Generalized likelihood-ratio test for VCMoE coefficient variation
@@ -91,18 +96,26 @@ clustered observations (for example cells from the same donor), use the
 cluster-robust path tests of \code{\link[=vcmoe_confband]{vcmoe_confband()}} instead.
 
 \strong{Null fits.} Local-grid fits use a constrained BFGS null optimizer.
-Joint-path fits use a grid-projected null: after every M-step each
-constrained coefficient path is replaced by its average over the grid
-points (equal weights by default; with \code{null_projection = "sample_weighted"}, weights proportional to the number of observations
-assigned to each nearest grid point), and constrained local slopes are set
-to zero. An optimizer error, or a null fit
+For joint-path fits, the plug-in null evaluates each tested full-fit
+coefficient path at the observed modifier values by linear interpolation,
+using the nearest endpoint outside the grid. It fixes that path at the
+arithmetic mean of these values and its local slope at zero. Dispersion
+paths use the fitted log scale. The remaining parameters and posterior
+membership probabilities are updated conditional on the fixed values.
+The choice of null method can change the statistic and p-value.
+To reproduce VCMoE 0.3.0, set \code{control = list(null_method = "projection")}.
+That method projects each tested path after every M-step using equal grid
+weights, or nearest-grid observation counts for \code{null_projection = "sample_weighted"}. The default of \code{\link[=vcmoe_fit_reduced]{vcmoe_fit_reduced()}} is grid projection
+for joint-path fits. An optimizer error, or a null fit
 that beats the full fit on the fitted objective, blocks the test and
 returns an \code{NA} p-value. A null fit that stops at its iteration limit gives
 a p-value with the warning \code{null_optimizer_not_fully_converged} and
 \code{null_converged = FALSE}; \code{strict = TRUE} blocks it, together with every
 other warning.
 
-\strong{Bootstrap.} Bootstrap refits preserve the engine of \code{fit}. Each refit
+\strong{Bootstrap.} Bootstrap refits preserve the engine of \code{fit} and the
+selected null method. Each plug-in draw computes its fixed levels from its
+own full refit. Each refit
 numbers its components independently, so a component-specific test follows
 the matched reference component into the refit; for a gating contrast with
 \code{k >= 3} both components of the contrast are followed. Draws whose null

@@ -2,7 +2,39 @@
   cbind(z_design, z_design * as.numeric(du))
 }
 
-.fit_binomial_logistic <- function(success, trials, design, weights, start, control) {
+# BFGS for the M-step routines. `fixed` (NULL, or a list with integer `index`
+# and numeric `value`) holds those coordinates of the parameter vector at
+# `value` and optimises the rest: the conditional M-step of the constrained
+# GLRT null. Without fixed coordinates this is the plain optim() call.
+.vcmoe_optim_bfgs <- function(start, objective, gradient = NULL, maxit, fixed = NULL) {
+  if (is.null(fixed) || !length(fixed$index)) {
+    return(stats::optim(start, objective, gradient, method = "BFGS",
+                        control = list(maxit = maxit)))
+  }
+  full <- start
+  full[fixed$index] <- fixed$value
+  free <- setdiff(seq_along(start), fixed$index)
+  if (!length(free)) {
+    return(list(par = full, value = objective(full), counts = c(`function` = 1L, gradient = 0L),
+                convergence = 0L, message = NULL))
+  }
+  expand <- function(x) {
+    out <- full
+    out[free] <- x
+    out
+  }
+  opt <- stats::optim(
+    full[free],
+    function(x) objective(expand(x)),
+    if (!is.null(gradient)) function(x) gradient(expand(x))[free],
+    method = "BFGS",
+    control = list(maxit = maxit)
+  )
+  opt$par <- expand(opt$par)
+  opt
+}
+
+.fit_binomial_logistic <- function(success, trials, design, weights, start, control, fixed = NULL) {
   weights <- pmax(weights, 0)
   if (sum(weights) <= 1e-10) {
     return(list(
@@ -29,8 +61,7 @@
     as.numeric(-crossprod(design, weights * (success - trials * prob)) + ridge * par)
   }
   opt <- tryCatch(
-    stats::optim(start, objective, gradient, method = "BFGS",
-                 control = list(maxit = control$gating_maxit)),
+    .vcmoe_optim_bfgs(start, objective, gradient, control$gating_maxit, fixed),
     error = function(e) NULL
   )
   if (is.null(opt) || any(!is.finite(opt$par))) {
@@ -54,7 +85,7 @@
   exp(pmin(pmax(eta, control$negbin_eta_min), control$negbin_eta_max))
 }
 
-.fit_negbin_loglink <- function(y, design, offset, weights, start, theta, control) {
+.fit_negbin_loglink <- function(y, design, offset, weights, start, theta, control, fixed = NULL) {
   weights <- pmax(weights, 0)
   if (sum(weights) <= control$min_component_weight) {
     return(list(
@@ -82,8 +113,7 @@
     as.numeric(-crossprod(design, weights * score_eta) + ridge * par)
   }
   opt <- tryCatch(
-    stats::optim(start, objective, gradient, method = "BFGS",
-                 control = list(maxit = control$negbin_mstep_maxit)),
+    .vcmoe_optim_bfgs(start, objective, gradient, control$negbin_mstep_maxit, fixed),
     error = function(e) NULL
   )
   if (is.null(opt) || any(!is.finite(opt$par))) {
@@ -148,7 +178,7 @@
 }
 
 .fit_gaussian_locallinear <- function(y, design, du, weights, start_coef,
-                                      start_sigma, start_sigma_slope, control) {
+                                      start_sigma, start_sigma_slope, control, fixed = NULL) {
   weights <- pmax(weights, 0)
   if (sum(weights) <= control$min_component_weight) {
     return(list(
@@ -182,12 +212,7 @@
     value + 0.5 * ridge * sum(beta^2) + 0.5 * sigma_ridge * par[[coef_len + 2L]]^2
   }
   opt <- tryCatch(
-    stats::optim(
-      start,
-      objective,
-      method = "BFGS",
-      control = list(maxit = control$gaussian_mstep_maxit)
-    ),
+    .vcmoe_optim_bfgs(start, objective, NULL, control$gaussian_mstep_maxit, fixed),
     error = function(e) NULL
   )
   if (is.null(opt) || any(!is.finite(opt$par))) {
@@ -213,7 +238,7 @@
   )
 }
 
-.mstep_gating <- function(gating_design, posterior, weights, beta_full, control) {
+.mstep_gating <- function(gating_design, posterior, weights, beta_full, control, fixed = NULL) {
   k <- ncol(posterior)
   n_terms <- ncol(gating_design)
   weights <- pmax(weights, 0)
@@ -236,8 +261,7 @@
       as.numeric(-crossprod(gating_design, weights * (posterior[, 1L] - p1)) + ridge * par)
     }
     opt <- tryCatch(
-      stats::optim(start, objective, gradient, method = "BFGS",
-                   control = list(maxit = control$gating_maxit)),
+      .vcmoe_optim_bfgs(start, objective, gradient, control$gating_maxit, fixed),
       error = function(e) NULL
     )
     if (is.null(opt) || any(!is.finite(opt$par))) {
@@ -272,8 +296,7 @@
     as.vector(t(grad)) + ridge * par
   }
   opt <- tryCatch(
-    stats::optim(start, objective, gradient, method = "BFGS",
-                 control = list(maxit = control$gating_maxit)),
+    .vcmoe_optim_bfgs(start, objective, gradient, control$gating_maxit, fixed),
     error = function(e) NULL
   )
   if (is.null(opt) || any(!is.finite(opt$par))) {
@@ -285,7 +308,12 @@
   .center_logits(beta_baseline)
 }
 
-.m_step <- function(y, trials, family, z_design, x_design, du, offset, weights, posterior, previous, control) {
+# `fixed` (constrained GLRT null only): NULL, or a list with `gating` (a list of
+# `index`/`value` in the gating M-step parameterization), `expert` (one such
+# list or NULL per component, in that component's expert-routine
+# parameterization) and `theta` (per component: a fixed theta, or NA).
+.m_step <- function(y, trials, family, z_design, x_design, du, offset, weights, posterior, previous, control,
+                    fixed = NULL) {
   k <- ncol(posterior)
   q <- ncol(z_design)
   p <- ncol(x_design)
@@ -310,7 +338,8 @@
         previous$expert_coef[component, ],
         previous$sigma[component],
         previous$sigma_slope[component] %||% 0,
-        control
+        control,
+        fixed = fixed$expert[[component]]
       )
       coef_c <- gaussian_fit$coef
       sigma[component] <- gaussian_fit$sigma
@@ -324,7 +353,8 @@
         expert_design,
         wc,
         previous$expert_coef[component, ],
-        control
+        control,
+        fixed = fixed$expert[[component]]
       )
       coef_c <- expert_fit$coef
       expert_convergence[component] <- expert_fit$convergence
@@ -337,12 +367,14 @@
         wc,
         previous$expert_coef[component, ],
         previous$theta[component],
-        control
+        control,
+        fixed = fixed$expert[[component]]
       )
       coef_c <- expert_fit$coef
       eta_c <- offset + as.numeric(expert_design %*% coef_c)
       mu_c <- .bounded_exp(eta_c, control)
-      theta[component] <- .fit_negbin_theta(
+      fixed_theta <- if (is.null(fixed$theta)) NA_real_ else fixed$theta[[component]]
+      theta[component] <- if (is.finite(fixed_theta)) fixed_theta else .fit_negbin_theta(
         y,
         mu_c,
         wc,
@@ -357,7 +389,8 @@
     expert_coef_norm[component] <- sqrt(sum(coef_c^2))
   }
 
-  beta_full <- .mstep_gating(gating_design, posterior, weights, previous$gating_coef, control)
+  beta_full <- .mstep_gating(gating_design, posterior, weights, previous$gating_coef, control,
+                             fixed = fixed$gating)
   list(
     expert_coef = expert_coef,
     gating_coef = beta_full,

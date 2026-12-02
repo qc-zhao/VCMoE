@@ -1,6 +1,6 @@
 Package: VCMoE
 Title: Varying-Coefficient Mixture-of-Experts Models
-Version: 0.3.0
+Version: 0.3.0.9000
 Authors@R: c(
     person("Qicheng", "Zhao", role = c("aut", "cre"), email = "790471666@qq.com"),
     person("Celia M.T.", "Greenwood", role = "aut"),
