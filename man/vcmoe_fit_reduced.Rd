@@ -18,19 +18,24 @@ gating contrast functions in \code{u}; \code{"expert_constant"} freezes expert m
 functions and family dispersion paths; \code{"all_constant"} freezes all
 fitted coefficient functions.}
 
-\item{control}{Controls for constrained null fitting. With the default
-\code{strict = TRUE}, a nonconverged reduced fit is rejected.}
+\item{control}{Controls for constrained null fitting. For joint-path fits,
+\code{null_method = "projection"} reproduces the VCMoE 0.3.0 default.
+Supplying \code{null_projection} (\code{"uniform"} or \code{"sample_weighted"}) also
+selects projection and conflicts with an explicit \code{null_method = "plugin"}.
+By default (\code{strict = FALSE}), a fit that reaches the iteration limit
+is returned with a warning. Set \code{strict = TRUE} to raise an error.}
 }
 \value{
 A reduced object of class \code{vcmoe} with recomputed posterior and
-likelihood caches.
+likelihood caches. \code{reduced_model$null_method} records the fitted method
+(\code{"plugin"}, \code{"projection"}, or \code{"bfgs"}).
 }
 \description{
-Refits a VCMoE object under a block-constant coefficient constraint. A
-local-grid reference uses the established constrained BFGS optimizer; a
-joint-path reference uses a grid projection (equal weights by default; see
-\code{null_projection} in \code{\link[=vcmoe_glrt]{vcmoe_glrt()}}) and applies the selected constraint
-after every M-step. This projection is not a
-generic constrained optimizer, and its diagnostic likelihood need not be
-monotone.
+Refits a VCMoE object under the same block-constant constraint and with
+the same null method as the corresponding test in \code{\link[=vcmoe_glrt]{vcmoe_glrt()}}.
+For joint-path fits, the default plug-in method fixes each constrained
+path at the mean of its full-fit values interpolated at the observed
+modifier values. Local slopes of constrained paths are fixed at zero.
+The remaining parameters are refitted conditional on those levels, which
+are estimated from the full fit. Local-grid fits use constrained BFGS.
 }

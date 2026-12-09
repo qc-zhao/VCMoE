@@ -1,5 +1,8 @@
 # VCMoE (development version)
 
+- `vcmoe_fit_reduced()` now uses the same plug-in default as `vcmoe_glrt()`
+  for joint-path fits and records the method in `reduced_model$null_method`.
+  To reproduce earlier reduced fits, use `control = list(null_method = "projection")`.
 - `vcmoe_glrt()` now uses a plug-in null by default for joint-path fits.
   Each tested coefficient path is fixed at its full-fit mean over the observed
   modifier values while the remaining parameters are refitted. This can

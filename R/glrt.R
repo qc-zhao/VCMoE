@@ -83,7 +83,7 @@
   weights <- control[["null_projection"]]
   if (!identical(fit$engine_id, "joint_path_em")) {
     if (!is.null(method)) {
-      stop("`null_method` is available only for joint-path GLRTs.", call. = FALSE)
+      stop("`null_method` is available only for joint-path fits.", call. = FALSE)
     }
     return("bfgs")
   }
@@ -1216,23 +1216,28 @@
 
 #' Fit a block-constant reduced VCMoE model
 #'
-#' Refits a VCMoE object under a block-constant coefficient constraint. A
-#' local-grid reference uses the established constrained BFGS optimizer; a
-#' joint-path reference uses a grid projection (equal weights by default; see
-#' `null_projection` in [vcmoe_glrt()]) and applies the selected constraint
-#' after every M-step. This projection is not a
-#' generic constrained optimizer, and its diagnostic likelihood need not be
-#' monotone.
+#' Refits a VCMoE object under the same block-constant constraint and with
+#' the same null method as the corresponding test in [vcmoe_glrt()].
+#' For joint-path fits, the default plug-in method fixes each constrained
+#' path at the mean of its full-fit values interpolated at the observed
+#' modifier values. Local slopes of constrained paths are fixed at zero.
+#' The remaining parameters are refitted conditional on those levels, which
+#' are estimated from the full fit. Local-grid fits use constrained BFGS.
 #'
 #' @param fit A `vcmoe` fit.
 #' @param constrain Constraint to impose. `"gating_constant"` freezes the
 #'   gating contrast functions in `u`; `"expert_constant"` freezes expert mean
 #'   functions and family dispersion paths; `"all_constant"` freezes all
 #'   fitted coefficient functions.
-#' @param control Controls for constrained null fitting. With the default
-#'   `strict = TRUE`, a nonconverged reduced fit is rejected.
+#' @param control Controls for constrained null fitting. For joint-path fits,
+#'   `null_method = "projection"` reproduces the VCMoE 0.3.0 default.
+#'   Supplying `null_projection` (`"uniform"` or `"sample_weighted"`) also
+#'   selects projection and conflicts with an explicit `null_method = "plugin"`.
+#'   By default (`strict = FALSE`), a fit that reaches the iteration limit
+#'   is returned with a warning. Set `strict = TRUE` to raise an error.
 #' @return A reduced object of class `vcmoe` with recomputed posterior and
-#'   likelihood caches.
+#'   likelihood caches. `reduced_model$null_method` records the fitted method
+#'   (`"plugin"`, `"projection"`, or `"bfgs"`).
 #' @export
 vcmoe_fit_reduced <- function(fit,
                               constrain = c(
@@ -1258,7 +1263,8 @@ vcmoe_fit_reduced <- function(fit,
     component = NULL,
     term = NULL
   )
-  reduced <- .vcmoe_glrt_null_fit(fit, constraint, control = control)
+  method <- .vcmoe_glrt_null_method(fit, control)
+  reduced <- .vcmoe_glrt_null_fit(fit, constraint, control = control, method = method)
   null_convergence <- reduced$diagnostics$glrt_null_optim_convergence %||% NA_integer_
   if (!is.finite(null_convergence) || null_convergence != 0L) {
     message <- paste0(
@@ -1276,6 +1282,7 @@ vcmoe_fit_reduced <- function(fit,
     source_class = class(fit),
     source_engine = fit$engine_id %||% "local_grid_em",
     null_engine = reduced$diagnostics$glrt_null_engine %||% NA_character_,
+    null_method = reduced$diagnostics$glrt_null_method,
     null_averaging_measure = reduced$diagnostics$glrt_null_averaging_measure %||%
       NA_character_,
     constrained_mle = isTRUE(reduced$diagnostics$glrt_null_constrained_mle),
@@ -1351,8 +1358,8 @@ vcmoe_fit_reduced <- function(fit,
 #' To reproduce VCMoE 0.3.0, set `control = list(null_method = "projection")`.
 #' That method projects each tested path after every M-step using equal grid
 #' weights, or nearest-grid observation counts for `null_projection =
-#' "sample_weighted"`. The default of [vcmoe_fit_reduced()] is grid projection
-#' for joint-path fits. An optimizer error, or a null fit
+#' "sample_weighted"`. [vcmoe_fit_reduced()] uses the same method for the
+#' corresponding block-constant fit. An optimizer error, or a null fit
 #' that beats the full fit on the fitted objective, blocks the test and
 #' returns an `NA` p-value. A null fit that stops at its iteration limit gives
 #' a p-value with the warning `null_optimizer_not_fully_converged` and

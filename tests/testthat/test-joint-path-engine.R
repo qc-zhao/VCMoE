@@ -226,7 +226,7 @@ test_that("joint-path analytic and bootstrap inference preserve the engine", {
   )))
 })
 
-test_that("joint-path GLRT uses the plug-in null and standalone reduced fits use projection", {
+test_that("joint-path reduced fits and GLRTs share the selected null method", {
   sim <- simulate_vcmoe_gaussian(n = 80, k = 2, seed = 8701, separation = 1.7)
   fit <- suppressWarnings(vcmoe_fit(
     y ~ z1 | x1,
@@ -237,18 +237,41 @@ test_that("joint-path GLRT uses the plug-in null and standalone reduced fits use
     engine = "joint_path_em",
     control = list(maxit = 8L, n_starts = 1L, seed = 8702, warn_ambiguous = FALSE)
   ))
-  reduced <- suppressWarnings(vcmoe_fit_reduced(
-    fit,
-    constrain = "gating_constant",
-    control = list(maxit = 4L, strict = FALSE)
+  reduce <- function(constrain, ...) suppressWarnings(vcmoe_fit_reduced(
+    fit, constrain = constrain, control = list(maxit = 2L, ...)
   ))
-  expect_identical(
-    reduced$diagnostics$glrt_null_engine,
-    "joint_path_em_constrained_null"
-  )
-  expect_true(all(is.finite(predict(reduced, type = "mean"))))
-  expect_true(all(apply(reduced$coefficients$gating, c(2L, 3L), stats::sd) < 1e-10))
-  expect_identical(reduced$reduced_model$null_averaging_measure, "uniform_grid")
+  cases <- list(gating_constant = c("constant_block", "gating"),
+                expert_constant = c("constant_block", "expert"),
+                all_constant = c("constant_all", "expert"))
+  for (constrain in names(cases)) {
+    case <- cases[[constrain]]
+    reduced <- reduce(constrain)
+    glrt_null <- suppressWarnings(vcmoe_glrt(
+      fit, sim$data, test = case[[1L]], coefficient_set = case[[2L]], control = list(maxit = 2L)
+    ))$null_fit
+    expect_identical(reduced$reduced_model$null_method, "plugin")
+    expect_identical(reduced$reduced_model$null_engine, "joint_path_em_constrained_null")
+    expect_identical(reduced$reduced_model$null_averaging_measure, "full_path_observation_mean")
+    expect_equal(reduced$coefficients, glrt_null$coefficients)
+    expect_equal(reduced$posterior, glrt_null$posterior)
+    expect_identical(reduced$reduced_model$null_convergence, glrt_null$diagnostics$glrt_null_optim_convergence)
+    expect_true(all(is.finite(predict(reduced, type = "mean"))))
+  }
+  plugin <- reduce("gating_constant", null_method = "plugin")
+  expect_equal(plugin$coefficients, reduce("gating_constant")$coefficients)
+  expect_true(all(apply(plugin$coefficients$gating, c(2L, 3L), stats::sd) < 1e-10))
+
+  for (weight in c("uniform", "sample_weighted")) {
+    legacy <- reduce("gating_constant", null_projection = weight)
+    projection <- reduce("gating_constant", null_method = "projection", null_projection = weight)
+    expect_identical(legacy$reduced_model$null_method, "projection")
+    measure <- if (weight == "uniform") "uniform_grid" else "nearest_grid_assignment_frequency"
+    expect_identical(legacy$reduced_model$null_averaging_measure, measure)
+    expect_equal(legacy$coefficients, projection$coefficients)
+    expect_error(reduce("gating_constant", null_method = "plugin", null_projection = weight), "null_projection")
+  }
+  expect_equal(reduce("gating_constant", null_method = "projection")$coefficients,
+               reduce("gating_constant", null_projection = "uniform")$coefficients)
 
   run <- function(..., source_fit = fit) suppressWarnings(vcmoe_glrt(
     source_fit, sim$data, test = "coefficient", coefficient_set = "expert", component = 1,
@@ -399,6 +422,12 @@ test_that("joint-path null failures propagate and nonconvergence blocks GLRT", {
   ))
   expect_identical(strict$status, "blocked")
   expect_match(strict$block_reason, "null_optimizer_not_fully_converged")
+  expect_warning(
+    reduced <- vcmoe_fit_reduced(fit, "expert_constant", control = list(maxit = 1L)),
+    "did not converge"
+  )
+  expect_identical(reduced$reduced_model$null_method, "plugin")
+  expect_identical(reduced$reduced_model$null_convergence, 1L)
   expect_error(
     vcmoe_fit_reduced(
       fit,
@@ -439,6 +468,10 @@ test_that("local-grid GLRT retains the constrained BFGS null engine", {
   )
   expect_identical(glrt$settings$theory_status, "analytic_calibration_not_validated_for_local_grid_fits")
   expect_identical(glrt$settings$null_method, "bfgs")
+  reduced <- suppressWarnings(vcmoe_fit_reduced(fit, "gating_constant", control = list(maxit = 2L)))
+  expect_identical(reduced$reduced_model$null_method, "bfgs")
+  expect_identical(reduced$reduced_model$null_engine, "local_grid_bfgs_constrained_null")
+  expect_error(vcmoe_fit_reduced(fit, control = list(null_method = "plugin")), "joint-path")
   expect_error(vcmoe_glrt(fit, sim$data, term = "z1", control = list(null_method = "plugin")),
                "joint-path")
   expect_true(glrt$settings$constrained_mle)

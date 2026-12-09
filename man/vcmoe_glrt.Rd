@@ -105,8 +105,8 @@ membership probabilities are updated conditional on the fixed values.
 The choice of null method can change the statistic and p-value.
 To reproduce VCMoE 0.3.0, set \code{control = list(null_method = "projection")}.
 That method projects each tested path after every M-step using equal grid
-weights, or nearest-grid observation counts for \code{null_projection = "sample_weighted"}. The default of \code{\link[=vcmoe_fit_reduced]{vcmoe_fit_reduced()}} is grid projection
-for joint-path fits. An optimizer error, or a null fit
+weights, or nearest-grid observation counts for \code{null_projection = "sample_weighted"}. \code{\link[=vcmoe_fit_reduced]{vcmoe_fit_reduced()}} uses the same method for the
+corresponding block-constant fit. An optimizer error, or a null fit
 that beats the full fit on the fitted objective, blocks the test and
 returns an \code{NA} p-value. A null fit that stops at its iteration limit gives
 a p-value with the warning \code{null_optimizer_not_fully_converged} and
